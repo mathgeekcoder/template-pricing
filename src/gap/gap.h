@@ -72,6 +72,8 @@ struct GapSolver {
     uint32_t iteration_count = 0;
     size_t lp_iteration_count = 0;
     size_t fractional_count = 0;
+    size_t num_inverts = 0;
+
     double _LB = -kHighsInf;
     double _UB = kHighsInf;
     double previous_logging_time = -1;
@@ -122,7 +124,10 @@ struct GapSolver {
 		tbl.add_column("Time", 10, 1);
 		tbl.add_column("Lp #Its", 11);
 		tbl.add_column("#Frac", 7);
-	}
+		tbl.add_column("#Price", 8, 1);
+        tbl.add_column("#Inv", 8, 1);
+        tbl.add_column("Dens%", 7, 1);
+    }
 
     void presolve();
     int solve();
@@ -144,7 +149,10 @@ struct GapSolver {
         const std::optional<double> total_reduced_cost = std::nullopt,
         const std::optional<int> basis_size = std::nullopt,
         const std::optional<double> pivots_per_sec = std::nullopt,
-        const std::optional<double> pivots_per_col = std::nullopt)
+        const std::optional<double> pivots_per_col = std::nullopt,
+        const std::optional<double> pricings_per_it = std::nullopt,
+        const std::optional<size_t> inverts_per_it = std::nullopt,
+        const std::optional<double> avg_density = std::nullopt)
     {
 		bool include_params = status == LogStatus::ValidTermination || status == LogStatus::Feasible;
 
@@ -171,6 +179,9 @@ struct GapSolver {
             lp_iteration_count,
             pivots_per_sec.has_value() ? std::to_string(*pivots_per_sec) : "",
             pivots_per_col.has_value() ? std::to_string(*pivots_per_col) : "",
+            pricings_per_it.has_value() ? std::to_string(*pricings_per_it) : "",
+            inverts_per_it.has_value() ? std::to_string(*inverts_per_it) : "",
+            avg_density.has_value() ? std::to_string(*avg_density) : "",
             status == LogStatus::Iteration || gap == std::nullopt ? int(basis_size == instance.machines) : int(!std::isnan(*gap)),
             (params.time_limit > 0 && total_time.TotalSeconds() > params.time_limit) ? 1 : 0,
             include_params ? params.to_json() : "",

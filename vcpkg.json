@@ -2,7 +2,10 @@
   "name": "highs-example",
   "version-string": "0",
   "dependencies": [
-    "highs",
+    {
+      "name": "highs",
+      "features": [ "extras" ]
+    },
     "quill",
     "argparse",
     "taskflow",

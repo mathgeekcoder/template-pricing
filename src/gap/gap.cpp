@@ -46,7 +46,7 @@ int GapSolver<RmpSolver>::solve() {
     presolve();
 
 	if (_UB == _LB) {
-        tbl.output(iteration_count, _LB, _UB, "-", "-", "-", "-", "-", total_time.TotalSeconds(), lp_iteration_count, "-");
+        tbl.output(iteration_count, _LB, _UB, "-", "-", "-", "-", "-", total_time.TotalSeconds(), lp_iteration_count, "-", "", 0, "");
         std::cout << std::format("Compact solution is integer optimal.");
 
 		write_log(LogStatus::CompactOptimal, 0, _LB, 0, instance.machines);
@@ -113,13 +113,15 @@ int GapSolver<RmpSolver>::solve_impl(FarkasType& farkas_pricer, PricerType& pric
     updateCompactSolution();
     double _rmpLB = rmp->getObjectiveValue();
 
-    tbl.output(iteration_count, _LB, _UB, "-", _rmpLB, "-", basis_size, rmp->getNumCol(), total_time.TotalSeconds(), lp_iteration_count, fractional_count);
-	write_log(LogStatus::Feasible, std::nullopt, _rmpLB, std::nullopt, basis_size, lp_iteration_count / rmp_time.TotalSeconds(), lp_iteration_count / static_cast<double>(rmp->getNumCol()));
+    tbl.output(iteration_count, _LB, _UB, "-", _rmpLB, "-", basis_size, rmp->getNumCol(), total_time.TotalSeconds(), lp_iteration_count, fractional_count, "", num_inverts, "");
+	write_log(LogStatus::Feasible, std::nullopt, _rmpLB, std::nullopt, basis_size, lp_iteration_count / rmp_time.TotalSeconds(), lp_iteration_count / static_cast<double>(rmp->getNumCol()), std::nullopt, num_inverts, std::nullopt);
 
     // primal simplex for warm-start "add columns"
-    pricer.init_feasible();
+    pricer.init_feasible(lp._solution.row_dual);  // for pessoa, assume LP duals are a better starting point
 
     double avg_pivots_per_column = lp_iteration_count / static_cast<double>(rmp->getNumCol()) / static_cast<double>(iteration_count);
+	double avg_density = 0.0, avg_pricings = 0.0;
+    int feasiblity_iteration_count = iteration_count;
 
     if (params.nodes > 0) {
         do {
@@ -142,8 +144,20 @@ rmp_time.pause();
                 break;
 			}
 
+            if constexpr (std::is_same_v<RmpSolver, Highs>) {
+                const HighsSimplexStats& stats = rmp->getSimplexStats();
+
+                // HiGHS discards the basis factorization when columns are added, so every master re-solve starts with one 
+                // refactorization regardless of the columns added. We report these separately, because they depend only on 
+                // the number of CG iterations, not on the columns generated.
+                // The remaining refactorizations are largely driven by the number of LP pivots per iteration; which is dependent on
+                // the structure of the columns that were added.
+				num_inverts += stats.num_invert - ((stats.num_invert > 0) ? 1 : 0);
+				//printf("RMP: %d iterations, %d num_invert, %.3f col_aq_density, %.3f row_DSE_density, %d new cols, %.2f %% new col basis\n", stats.iteration_count, stats.num_invert, stats.col_aq_density, stats.row_DSE_density, added_columns, (100.0 * new_column_basis) / added_columns);
+            }
+
             _rmpLB = rmp->getObjectiveValue();
-            auto& solution = rmp->getSolution();
+            const auto& solution = rmp->getSolution();
 
             updateCompactSolution();
             lp_iteration_count += get_lp_iters();
@@ -152,32 +166,59 @@ rmp_time.pause();
 cg_time.start();
             pricer.update();
             optimal_pricing = pricer.optimize(solution.row_dual, pricing, _reduced_costs);
+            _LB = std::max(_LB, pricer.best_bound());
 cg_time.pause();
+
+            // check before removing/adding columns
+            if constexpr (std::is_same_v<RmpSolver, Highs>) {
+                const int rows = rmp->getNumRow();
+                std::vector<double> rhs(rows);
+                std::vector<double> sol(rows);
+                std::vector<HighsInt> sol_idx(rows);
+
+                double avg = 0;
+                int num_nonzero = 0;
+
+                for (int m = 0; m < instance.machines; ++m) {
+                    if (_reduced_costs[m] > 1e-6) {
+                        std::fill(rhs.begin(), rhs.end(), 0.0);
+
+                        for (auto row : pricing[m].solution)
+                            rhs[row] = 1.0;
+
+                        HighsInt nnz = 0, d = 0;
+                        if (rmp->getBasisSolve(rhs.data(), sol.data(), &nnz, sol_idx.data()) == HighsStatus::kOk) {
+                            for (int i = 0; i < nnz; ++i) {
+                                d += (int)(sol[sol_idx[i]] > 1e-9);
+                            }
+
+                            avg += d * 100.0 / rows;
+                            ++num_nonzero;
+                        }
+                    }
+                }
+
+                if (num_nonzero > 0) {
+                    avg_density = ((iteration_count - 1) * avg_density + avg / num_nonzero) / static_cast<double>(iteration_count);
+                }
+            }
 
             column_management.reduce(iteration_count);
             added_columns = add_columns(_reduced_costs);
 
-            double lb = std::ceil(_LB - 1e-6);
-            double gap = (_UB - lb) / _UB;
+            double gap = (_UB - std::ceil(_LB - 1e-6)) / _UB;
 
-            if (modelStatus == HighsModelStatus::kOptimal) {
-                // ASSUMES lambda <= 1, otherwise need to scale (e.g. _rmpLB / (1 + reduced cost))
-                // This is only valid in root node, otherwise need to keep track of worst node
-                _LB = std::max(_LB, _rmpLB - optimal_pricing);
-
-                // check if we can stop
-                lb = std::ceil(_LB - 1e-6);
-                gap = (_UB - lb) / _UB;
-
-                if (gap < params.gap || lb + 1e-6 >= _rmpLB)
-                    break;
-            }
+			// relative gap tolerance or RMP objective <= ceil(LB)
+            if (gap < params.gap)
+                break;
 
             // logging
-            write_log(LogStatus::Iteration, gap * 100, _rmpLB, optimal_pricing, basis_size, lp_iteration_count / rmp_time.TotalSeconds(), lp_iteration_per_column);
+			double pricings_per_it = pricer.avg_calls();
+            avg_pricings += pricings_per_it;
+            write_log(LogStatus::Iteration, gap * 100, _rmpLB, optimal_pricing, basis_size, lp_iteration_count / rmp_time.TotalSeconds(), lp_iteration_per_column, pricings_per_it, num_inverts, avg_density);
 
             if (iteration_count % ITERATION_OUTPUT == 0 && total_time.TotalSeconds() - previous_logging_time > ITERATION_TIME) {
-                tbl.output(iteration_count, _LB, _UB, gap * 100, _rmpLB, optimal_pricing, basis_size, rmp->getNumCol(), total_time.TotalSeconds(), lp_iteration_count, fractional_count);
+                tbl.output(iteration_count, _LB, _UB, gap * 100, _rmpLB, optimal_pricing, basis_size, rmp->getNumCol(), total_time.TotalSeconds(), lp_iteration_count, fractional_count, pricings_per_it, num_inverts, avg_density);
                 previous_logging_time = total_time.TotalSeconds();
             }
 
@@ -189,12 +230,12 @@ cg_time.pause();
 
 	double lb = std::ceil(_LB - 1e-6);
     double gap = (_UB - lb) / _UB;
-    tbl.output(iteration_count, lb, _UB, gap * 100, _rmpLB, optimal_pricing, basis_size, rmp->getNumCol(), total_time.TotalSeconds(), lp_iteration_count, fractional_count);
+    tbl.output(iteration_count, lb, _UB, gap * 100, _rmpLB, optimal_pricing, basis_size, rmp->getNumCol(), total_time.TotalSeconds(), lp_iteration_count, fractional_count, pricer.avg_calls(), num_inverts, avg_density);
 
 	// provide additional status information
 	LogStatus last_status = LogStatus::Iteration;
 
-    if (gap < params.gap || lb + 1e-6 >= _rmpLB)
+    if (gap < params.gap)
         last_status = LogStatus::Gap;
     else if (added_columns == 0)
         last_status = LogStatus::Optimal;
@@ -203,11 +244,11 @@ cg_time.pause();
     else if (should_stop)
 		last_status = LogStatus::UserInterrupt;
 
-	write_log(last_status, std::abs(gap * 100), _rmpLB, optimal_pricing, basis_size, lp_iteration_count / rmp_time.TotalSeconds(), avg_pivots_per_column);
+	write_log(last_status, std::abs(gap * 100), _rmpLB, optimal_pricing, basis_size, lp_iteration_count / rmp_time.TotalSeconds(), avg_pivots_per_column, avg_pricings / (iteration_count - feasiblity_iteration_count), num_inverts, avg_density);
 
 	// final entry only if not user interrupted
     if (!should_stop) {
-        write_log(LogStatus::ValidTermination, std::abs(gap * 100), _rmpLB, optimal_pricing, basis_size, lp_iteration_count / rmp_time.TotalSeconds(), avg_pivots_per_column);
+        write_log(LogStatus::ValidTermination, std::abs(gap * 100), _rmpLB, optimal_pricing, basis_size, lp_iteration_count / rmp_time.TotalSeconds(), avg_pivots_per_column, avg_pricings / (iteration_count - feasiblity_iteration_count), num_inverts, avg_density);
     }
 
     std::cout << std::format("\n"
@@ -219,7 +260,101 @@ cg_time.pause();
 		"#Cols: {}\n"  
         "Gap  : {:.2f}% \n"
         "Pvt/s: {:.2f}\n", 
-        instance.name, _pricer_name, rmp_time.TotalSeconds(), cg_time.TotalSeconds(), total_time.TotalSeconds(), rmp->getNumCol(), gap, lp_iteration_count / rmp_time.TotalSeconds());
+        instance.name, _pricer_name, rmp_time.TotalSeconds(), cg_time.TotalSeconds(), total_time.TotalSeconds(), rmp->getNumCol(), gap * 100, lp_iteration_count / rmp_time.TotalSeconds());
+
+
+ //   // lets look at all the machines and see if we can pair them based on their similarity, i.e., which pairs have similar conflicting jobs.
+	//std::vector<std::vector<double>> machine_jobs(instance.machines, std::vector<double>(instance.jobs, 0.0));
+
+	//const auto& solution = rmp->getSolution();
+	//for (int c = 0; c < rmp->getNumCol(); ++c) {
+	//	if (solution.col_value[c] > 1e-6) {
+	//		const auto& col = get_column(*rmp.get(), c);
+
+ //           auto end = std::prev(col.end());
+ //           auto machine = *end - instance.jobs;
+
+ //           for (auto it = col.begin(); it != end; ++it) {
+ //               machine_jobs[machine][*it] += solution.col_value[c];
+ //           }
+	//	}
+	//}
+
+ //   //// instead of using RMP root node, lets try initializing similarity directly from the instance (makes it fast)
+	////for (int m = 0; m < instance.machines; ++m) {
+	////	for (int j = 0; j < instance.jobs; ++j) {
+	////		machine_jobs[m][j] = instance.costs[m][j] / instance.demands[m][j] / instance.capacity[m];
+	////	}
+	////}
+
+
+	//// calculate similarity between machines based on their fractional job assignments
+	//std::vector<double> machine_similarity(instance.machines * (instance.machines - 1) / 2, 0.0);
+ //   std::vector<double> machine_norm(instance.machines, 0.0);
+
+	//for (int m = 0; m < instance.machines; ++m) {
+	//	for (int j = 0; j < instance.jobs; ++j) {
+	//		machine_norm[m] += machine_jobs[m][j] * machine_jobs[m][j];
+	//	}
+
+	//	machine_norm[m] = std::sqrt(machine_norm[m]);
+	//}
+
+ //   int idx = 0;
+
+	//for (int m1 = 0; m1 < instance.machines; ++m1) {
+	//	for (int m2 = m1 + 1; m2 < instance.machines; ++m2) {
+	//		double similarity = 0.0;
+
+	//		for (int j = 0; j < instance.jobs; ++j) {
+	//			similarity += machine_jobs[m1][j] * machine_jobs[m2][j];
+	//		}
+
+	//		machine_similarity[idx++] = similarity / (machine_norm[m1] * machine_norm[m2]);
+	//	}
+	//}
+
+	//// greedily pair machines based on sorted similarity
+	//std::vector<int> pair_index(instance.machines * (instance.machines - 1) / 2, 0);
+	//std::iota(pair_index.begin(), pair_index.end(), 0);
+
+	//std::sort(pair_index.begin(), pair_index.end(), [&](int a, int b) {
+	//	return machine_similarity[a] > machine_similarity[b];
+	//});
+
+	//std::vector<bool> paired(instance.machines, false);
+	//std::vector<std::pair<int, int>> machine_pairs;
+
+ //   double c1 = (instance.machines - 0.5) * (instance.machines - 0.5);
+
+	//for (int idx : pair_index) {
+ //       // I honestly don't think the math is worth the memory savings?
+ //       int m1 = std::floor(instance.machines - 0.5 - std::sqrt(c1 - 2 * idx));
+ //       int m2 = idx + m1 + 1 - instance.machines * m1 + m1 * (m1 + 1) / 2;
+
+ //       // debug, print
+	//	//printf("Pairing machines %d and %d with similarity %.4f\n", m1, m2, machine_similarity[idx]);
+
+	//	if (!paired[m1] && !paired[m2]) {
+	//		paired[m1] = paired[m2] = true;
+	//		machine_pairs.emplace_back(m1, m2);
+	//	}
+	//}
+
+	//// output machine pairs
+	//std::cout << "Machine Pairs based on similarity: ";
+	//for (const auto& pair : machine_pairs) {
+ //       //int idx = pair.first * instance.machines - pair.first * (pair.first + 1) / 2 + pair.second - pair.first - 1;
+ //       //std::cout << pair.first << " " << pair.second << " " << machine_similarity[idx] << "\n";
+ //       std::cout << pair.first << " " << pair.second << " ";
+	//}
+
+	//// print any remaining unpaired machines
+	//for (int m = 0; m < instance.machines; ++m) {
+	//	if (!paired[m]) {
+	//		std::cout << m << "\n";
+	//	}
+	//}
 
     return 0;
 }
@@ -249,7 +384,19 @@ bool GapSolver<RmpSolver>::restoreFeasibility(FarkasType& farkas_pricer) {
 
     // initialize RMP if empty
     cg_time.start();
-    if (farkas_pricer.optimize(ones, pricing, _reduced_costs) > -kHighsInf) {
+
+    bool has_columns = false;
+
+    // use LP relaxation duals to improve dantzig pricing
+	if constexpr (std::is_same_v<FarkasType, DantzigFarkas<RmpSolver>>) {
+        has_columns = farkas_pricer.optimize(lp._solution.row_dual, pricing, _reduced_costs) > -kHighsInf;
+    }
+	else {
+        // template pricing already uses LP for template, also using the duals doesn't seem to help
+        has_columns = farkas_pricer.optimize(ones, pricing, _reduced_costs) > -kHighsInf;
+	}
+
+    if (has_columns) {
         int from = rmp->getNumCol();
         int added = add_columns(_reduced_costs);
 
@@ -274,6 +421,11 @@ bool GapSolver<RmpSolver>::restoreFeasibility(FarkasType& farkas_pricer) {
         auto status = rmp->run();
         auto modelStatus = rmp->getModelStatus();
         double count_infeasibilities = std::ceil(rmp->getObjectiveValue() - 1e-6);
+
+        if constexpr (std::is_same_v<RmpSolver, Highs>) {
+            num_inverts += rmp->getSimplexStats().num_invert - ((rmp->getSimplexStats().num_invert > 0) ? 1 : 0);
+        }
+
         rmp_time.pause();
 
         if (modelStatus == HighsModelStatus::kTimeLimit) {
@@ -363,7 +515,7 @@ bool GapSolver<RmpSolver>::restoreFeasibility(FarkasType& farkas_pricer) {
 
         // debugging
         if (iteration_count % ITERATION_OUTPUT == 0 && total_time.TotalSeconds() - previous_logging_time > ITERATION_TIME && has_dual_ray) {
-            tbl.output(iteration_count, _LB, "-", "-", "-", "-", basis_size, rmp->getNumCol() - dummy_cols, total_time.TotalSeconds(), lp_iteration_count, -count_infeasibilities);
+            tbl.output(iteration_count, _LB, "-", "-", "-", "-", basis_size, rmp->getNumCol() - dummy_cols, total_time.TotalSeconds(), lp_iteration_count, -count_infeasibilities, "", num_inverts, "");
             previous_logging_time = total_time.TotalSeconds();
         }
 

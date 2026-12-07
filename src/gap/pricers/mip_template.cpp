@@ -48,6 +48,7 @@ template <typename RmpSolver>
 double GapPricingMIP<RmpSolver>::optimize_template(const std::vector<double>& template_obj, const std::vector<double>& duals, double offset) {
     // heuristic dual & template
     double tmp = optimize(duals, offset);
+
     if (tmp <= 1e-6) {
         return tmp;
     }
@@ -99,16 +100,6 @@ double GapPricingMIP<RmpSolver>::optimize_template(const std::vector<double>& te
     return tmp;
 }
 
-
-template <typename RmpSolver>
-TemplatePrice<RmpSolver>::TemplatePrice(const TemplatePrice& copy) {
-    _rmp = copy._rmp;
-    _instance = copy._instance;
-    _template = copy._template;
-    _mip = std::make_unique<PricingBlockVector<GapPricingMIP<RmpSolver>>>(copy._instance->machines);
-    _mip->init(*_instance);
-}
-
 template <typename RmpSolver>
 void TemplatePrice<RmpSolver>::init(tf::Executor* executor, RmpSolver* rmp, GapInstance* instance) {
     _rmp = rmp;
@@ -145,6 +136,7 @@ double TemplatePrice<RmpSolver>::optimize(const std::vector<double>& duals, Pric
     for (int m = 0; m < _instance->machines; ++m)
         optimal_pricing += reduced_costs[m] > 1e-6 ? reduced_costs[m] : 0.0;
 
+    _best_bound = std::max(_best_bound, _rmp->getObjectiveValue() - sum(reduced_costs, 0.0));
     return optimal_pricing;
 }
 

@@ -4,8 +4,8 @@
 #include "highs/Highs.h"
 
 struct CsvSchema {
-	static constexpr char const* header = "instance,class,machines,jobs,algorithm,solver,farkas,replication,iterations,lb,ub,gap,obj,redcost,basis,cols,rmptime,cgtime,time,lpiters,lpiters_per_second,lpiters_per_column,has_integer,timeout,params,last";
-	static constexpr char const* format = "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\",{}";
+	static constexpr char const* header = "instance,class,machines,jobs,algorithm,solver,farkas,replication,iterations,lb,ub,gap,obj,redcost,basis,cols,rmptime,cgtime,time,lpiters,lpiters_per_second,lpiters_per_column,pricings_per_it,inverts,avg_density,has_integer,timeout,params,last";
+	static constexpr char const* format = "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\",{}";
 };
 
 // PricingBlockArray has a fixed number of blocks, and each block has a different pricing problem

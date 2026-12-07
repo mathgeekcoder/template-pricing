@@ -249,6 +249,11 @@ struct std_counter
     const size_t size() const { return count; }
 };
 
+template <typename Container, typename T>
+T sum(const Container& container, T init) {
+    return std::accumulate(container.begin(), container.end(), init);
+}
+
 template <typename Container, typename T, typename Lookup>
 T sum(const Container& container, T init, Lookup& op) {
     return std::accumulate(container.begin(), container.end(), init, [&](T acc, const auto& elem) {

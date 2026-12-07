@@ -1,31 +1,84 @@
 #include "pessoa.h"
 
-double norm(const std::vector<double>& a) {
-	double norm = 0;
-	for (const auto& v : a) {
-		norm += v * v;
-	}
-	return std::sqrt(norm);
+
+namespace {
+    double norm_n(const std::vector<double>& a, size_t n) {
+        double norm = 0;
+        for (size_t i = 0; i < n; ++i) {
+            norm += a[i] * a[i];
+        }
+        return std::sqrt(norm);
+    }
+
+    double norm_n(const std::vector<double>& a, const std::vector<double>& b, size_t n) {
+        double norm = 0;
+        for (size_t i = 0; i < n; ++i) {
+            norm += (a[i] - b[i]) * (a[i] - b[i]);
+        }
+        return std::sqrt(norm);
+    }
+};
+
+template <typename RmpSolver>
+void PessoaPrice<RmpSolver>::update_bound(double bound, const std::vector<double>& duals, const PricingBlockVector<GapPricing>& pricing) {
+    if (bound > _best_bound) {
+        _best_bound = bound;
+
+        std::copy(duals.begin(), duals.begin() + _instance->jobs, dual_in.begin());
+        std::fill(g_in.begin(), g_in.end(), 1);
+
+        for (int m = 0; m < _instance->machines; ++m) {
+            // always skip last index, which is the convexity index
+            for (auto it = pricing[m].solution.begin(), end = std::prev(pricing[m].solution.end()); it != end; ++it) {
+                --g_in[*it];
+            }
+        }
+    }
 }
 
-double norm(const std::vector<double>& a, const std::vector<double>& b) {
-	double norm = 0;
-    for (size_t i = 0, end = a.size(); i < end; ++i) {
-		norm += (a[i] - b[i]) * (a[i] - b[i]);
-	}
-	return std::sqrt(norm);
-}
 
 template <typename RmpSolver>
 double PessoaPrice<RmpSolver>::optimize(const std::vector<double>& dual_out, PricingBlockVector<GapPricing>& pricing, std::vector<double>& reduced_costs) {
+	std::fill(_counts.begin(), _counts.end(), 1);
+    tf::IndexRange range(0, _instance->machines, 1);
+
+    // initialize if not set
+    if (_best_bound == -kHighsInf) {
+        std::fill(_counts.begin(), _counts.end(), 2);
+        tf::Taskflow taskflow;
+
+        auto optimize = taskflow.for_each_by_index(range, [&](tf::IndexRange<int> subrange) {
+            std::vector<double> obj(_instance->jobs);
+
+            for (int m = subrange.begin(); m < subrange.end(); m += subrange.step_size()) {
+                const auto& costs = _instance->costs[m];
+
+                for (int j = 0; j < _instance->jobs; ++j) {
+                    obj[j] = dual_in[j] - costs[j];
+                }
+
+                reduced_costs[m] = pricing[m].optimize(obj, 0);
+				pricing[m].solution.push_back(_instance->jobs + m);
+            }
+        });
+
+        _executor->run(std::move(taskflow)).wait();
+		update_bound(sum(dual_in, 0.0) - sum(reduced_costs, 0.0), dual_in, pricing);
+	}
+
     double optimal_pricing = dantzig.optimize(dual_out, pricing, reduced_costs);
+    update_bound(sum(dual_out, 0.0) - sum(reduced_costs, 0.0), dual_out, pricing);
 
     if (optimal_pricing < 1e-6)
         return optimal_pricing;
 
+	const int JOBS = _instance->jobs;
+
     int k = 1;
     double alpha_tilde = 0;
     double beta = 0;
+	std::vector<double> pi_0 = dual_in;  // take a copy in case dual_in is updated
+    std::vector<double> rc_sep(_instance->machines, 0);
 
     tf::Taskflow taskflow;
 
@@ -40,83 +93,87 @@ double PessoaPrice<RmpSolver>::optimize(const std::vector<double>& dual_out, Pri
         beta = 0;
 
         // stabilize duals for pricing
-        if (norm(g_in) == 0 || k > 1) {
-            for (int row = _rmp->getNumRow() - 1; row >= 0; --row) {
-                dual_sep[row] = alpha_tilde * dual_in[row] + (1 - alpha_tilde) * dual_out[row];
+        if (norm_n(g_in, JOBS) == 0 || k > 1) {
+            for (int row = 0; row < JOBS; ++row) {
+                dual_sep[row] = alpha_tilde * pi_0[row] + (1 - alpha_tilde) * dual_out[row];
             }
         }
         else {
             // step 1. pi_tilde
-            std::vector<double> pi_tilde(_rmp->getNumRow());
+            std::vector<double> pi_tilde(JOBS);
 
-            for (int row = _rmp->getNumRow() - 1; row >= 0; --row) {
-                pi_tilde[row] = alpha_tilde * dual_in[row] + (1 - alpha_tilde) * dual_out[row];
+            for (int row = 0; row < JOBS; ++row) {
+                pi_tilde[row] = alpha_tilde * pi_0[row] + (1 - alpha_tilde) * dual_out[row];
             }
 
             // step 2. pi_g
-            std::vector<double> pi_g(_rmp->getNumRow());
-            double g = norm(dual_out, dual_in) / norm(g_in);
+            std::vector<double> pi_g(JOBS);
+            double g = norm_n(dual_out, pi_0, JOBS) / norm_n(g_in, JOBS);
 
-            for (int row = _rmp->getNumRow() - 1; row >= 0; --row) {
-                pi_g[row] = dual_in[row] + g * g_in[row];
+            for (int row = 0; row < JOBS; ++row) {
+                pi_g[row] = pi_0[row] + g * g_in[row];
             }
 
             // step 2.5. 
             // beta = cos(angle between (dual_out - dual_in) and (pi_g - dual_in))
             double dp = 0;
-            for (int row = _rmp->getNumRow() - 1; row >= 0; --row) {
-                dp += (dual_out[row] - dual_in[row]) * (pi_g[row] - dual_in[row]);
+            for (int row = 0; row < JOBS; ++row) {
+                dp += (dual_out[row] - pi_0[row]) * (pi_g[row] - pi_0[row]);
             }
-            beta = dp / (norm(dual_out, dual_in) * norm(pi_g, dual_in));  // (0, 1]
+            beta = std::clamp(dp / (norm_n(dual_out, pi_0, JOBS) * norm_n(pi_g, pi_0, JOBS)), 0.0, 1.0);  // (0, 1]
+			if (std::isnan(beta)) beta = 0.0;
 
             // step 3. rho
-            std::vector<double> rho(_rmp->getNumRow());
-            for (int row = _rmp->getNumRow() - 1; row >= 0; --row) {
+            std::vector<double> rho(JOBS);
+            for (int row = 0; row < JOBS; ++row) {
                 rho[row] = beta * pi_g[row] + (1 - beta) * dual_out[row];
             }
 
             // step 4. dual_sep
-            double coeff = norm(pi_tilde, dual_in) / norm(rho, dual_in);
+            double coeff = norm_n(pi_tilde, pi_0, JOBS) / norm_n(rho, pi_0, JOBS);
 
-            for (int row = _rmp->getNumRow() - 1; row >= 0; --row) {
-                dual_sep[row] = std::max(0.0, dual_in[row] + coeff * (rho[row] - dual_in[row]));
+            for (int row = 0; row < JOBS; ++row) {
+                dual_sep[row] = std::max(0.0, pi_0[row] + coeff * (rho[row] - pi_0[row]));
             }
         }
 	});
 
 
     // optimal pricing for bounds
-    tf::IndexRange range(0, _instance->machines, 1);
-
     auto optimize = taskflow.for_each_by_index(range, [&](tf::IndexRange<int> subrange) {
-        std::vector<double> obj(_instance->jobs);
+        std::vector<double> obj(JOBS);
 
         for (int m = subrange.begin(); m < subrange.end(); m += subrange.step_size()) {
 			const auto& costs = _instance->costs[m];
 
-            for (int j = 0; j < _instance->jobs; ++j) {
+            for (int j = 0; j < JOBS; ++j) {
                 obj[j] = dual_sep[j] - costs[j];
             }
 
-            pricing[m].optimize(obj, dual_sep[_instance->jobs + m]);
+			++_counts[m];
+            rc_sep[m] = pricing[m].optimize(obj, 0);
 
-            reduced_costs[m] = dual_out[_instance->jobs + m];
+            reduced_costs[m] = dual_out[JOBS + m];
             for (auto j : pricing[m].solution) {
                 reduced_costs[m] += dual_out[j] - costs[j];
             }
 
-            pricing[m].solution.push_back(_instance->jobs + m);
+            pricing[m].solution.push_back(JOBS + m);
         }
     });
 
     auto check = taskflow.emplace([&]() {
-        bool any = false;
+        // check for improved bound
+        update_bound(sum(dual_sep, 0.0) - sum(rc_sep, 0.0), dual_sep, pricing);
 
-        for (int m = 0; m < _instance->machines && any == false; ++m) {
-            any = (reduced_costs[m] > 1e-6);
+        // check for any "good" columns
+        bool any_out = false;
+
+        for (int m = 0; m < _instance->machines; ++m) {
+            any_out |= (reduced_costs[m] > 1e-6);
         }
 
-        if (any == true || (alpha_tilde == 0.0 && beta == 0.0)) {
+        if (any_out == true || (alpha_tilde == 0.0 && beta == 0.0)) {
             return 1;
         }
 
@@ -125,25 +182,23 @@ double PessoaPrice<RmpSolver>::optimize(const std::vector<double>& dual_out, Pri
     });
 
     auto finalize = taskflow.emplace([&]() {
-        // Compute subgradient at separation point
-        // even if RMP is a cover on jobs, we want to find the subgradient for a partition
-        std::fill(g_sep.begin(), g_sep.end(), -1);
-
-        for (int m = 0; m < _instance->machines; ++m) {
-            for (int j : pricing[m].solution) {
-                ++g_sep[j];
-            }
-        }
-
         // Only adjust alpha if no mispricing
         if (k == 1) {
+            // Directional derivative at separation point: g_sep[j] = 1 - (# times job j is covered)
             double v = 0;
-            for (int j = 0; j < _instance->jobs; ++j) {
-                v += g_sep[j] * (dual_out[j] - dual_in[j]);
+            for (int j = 0; j < JOBS; ++j) {
+                v += dual_out[j] - pi_0[j];
+            }
+
+            for (int m = 0; m < _instance->machines; ++m) {
+                for (auto it = pricing[m].solution.begin(), end = std::prev(pricing[m].solution.end()); it != end; ++it) {
+                    v -= dual_out[*it] - pi_0[*it];
+                }
             }
 
             // alpha in [0, 1)
-            alpha = v > 0 ? std::min(1.0 - 1e-4, alpha + (1.0 - alpha) * 0.1) : std::max(0.0, alpha - 0.1);
+            alpha = v > 0 ? std::max(0.0, alpha - 0.1)                          // ascent continues -> step further
+                          : std::min(1.0 - 1e-4, alpha + (1.0 - alpha) * 0.1);  // overshoot -> stabilize more
         }
     });
 

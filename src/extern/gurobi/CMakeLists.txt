@@ -10,7 +10,7 @@ if(GUROBI_INCLUDE_DIRS MATCHES "-NOTFOUND$")
     message(STATUS "Gurobi disabled: header not found")
 else()
     find_library(GUROBI_LIB
-        NAMES libgurobi120.so gurobi120.lib
+        NAMES libgurobi130.so gurobi130.lib
         HINTS ${GUROBI_DIR} $ENV{GUROBI_HOME}
         PATH_SUFFIXES lib)
 

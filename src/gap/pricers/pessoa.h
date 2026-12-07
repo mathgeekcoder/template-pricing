@@ -15,12 +15,13 @@ struct PessoaPrice {
     tf::Executor* _executor = nullptr;
     DantzigPrice<RmpSolver> dantzig;
 
-    double best_reduced_cost = kHighsInf;
+    double _best_bound = -kHighsInf;
     double alpha = 0.0;
     size_t mis_price = 0;
 
     std::vector<double> dual_sep, dual_in;
-    std::vector<double> g_sep, g_in;
+    std::vector<double> g_in;
+    std::vector<int> _counts;
 
     void init(tf::Executor* executor, RmpSolver* rmp, GapInstance* instance) {
         dantzig.init(executor, rmp, instance);
@@ -28,28 +29,30 @@ struct PessoaPrice {
         _instance = instance;
 		_executor = executor;
 
-        dual_sep.resize(rmp->getNumRow(), 0);
-        dual_in.resize(rmp->getNumRow(), 0);
+        dual_sep.resize(instance->jobs, 0);
+        dual_in.resize(instance->jobs, 0);
+        g_in.resize(instance->jobs, 0);
 
-		g_sep.resize(rmp->getNumRow(), 0);
-        g_in.resize(rmp->getNumRow(), 0);
+		_counts.resize(instance->machines, 0);
     }
 
-    void init_feasible() {
-        dual_in = _rmp->getSolution().row_dual;
-        dual_sep = _rmp->getSolution().row_dual;
+    void init_feasible(const std::vector<double>& row_dual) {
+		// row_dual is longer than the number of jobs, but we only care about the first part
+		std::copy(row_dual.begin(), row_dual.begin() + _instance->jobs, dual_in.begin());
+		std::copy(row_dual.begin(), row_dual.begin() + _instance->jobs, dual_sep.begin());
     }
 
     void update() {
         dantzig.update();
-
-        if (_rmp->getObjectiveValue() + 1e-6 < best_reduced_cost) {
-            best_reduced_cost = _rmp->getObjectiveValue();
-            dual_in.swap(dual_sep);
-			g_in.swap(g_sep);
-        }
     }
+
+    double best_bound() {
+        return _best_bound;
+    }
+
+    void update_bound(double bound, const std::vector<double>& duals, const PricingBlockVector<GapPricing>& pricing);
 
     void debug(std::string algorithm) {}
     double optimize(const std::vector<double>& duals, PricingBlockVector<GapPricing>& pricing, std::vector<double>& reduced_costs);
+    double avg_calls() { return std::accumulate(_counts.begin(), _counts.end(), 0.0) / _counts.size(); }
 };
