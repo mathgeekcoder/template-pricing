@@ -156,6 +156,7 @@ rmp_time.pause();
 				//printf("RMP: %d iterations, %d num_invert, %.3f col_aq_density, %.3f row_DSE_density, %d new cols, %.2f %% new col basis\n", stats.iteration_count, stats.num_invert, stats.col_aq_density, stats.row_DSE_density, added_columns, (100.0 * new_column_basis) / added_columns);
             }
 
+			bool has_objective_decreased = (_rmpLB - rmp->getObjectiveValue()) > 1e-4;
             _rmpLB = rmp->getObjectiveValue();
             const auto& solution = rmp->getSolution();
 
@@ -203,7 +204,11 @@ cg_time.pause();
                 }
             }
 
-            column_management.reduce(iteration_count);
+            // only remove columns if the objective decreased, otherwise we may remove columns that are still useful
+            if (has_objective_decreased) {
+                column_management.reduce(iteration_count);
+            }
+
             added_columns = add_columns(_reduced_costs);
 
             double gap = (_UB - std::ceil(_LB - 1e-6)) / _UB;
