@@ -156,7 +156,7 @@ rmp_time.pause();
 				//printf("RMP: %d iterations, %d num_invert, %.3f col_aq_density, %.3f row_DSE_density, %d new cols, %.2f %% new col basis\n", stats.iteration_count, stats.num_invert, stats.col_aq_density, stats.row_DSE_density, added_columns, (100.0 * new_column_basis) / added_columns);
             }
 
-			bool has_objective_decreased = (_rmpLB - rmp->getObjectiveValue()) > 1e-4;
+			bool has_objective_decreased = (_rmpLB - rmp->getObjectiveValue()) > 1e-2;
             _rmpLB = rmp->getObjectiveValue();
             const auto& solution = rmp->getSolution();
 
